@@ -1,0 +1,25 @@
+{
+  "company": {
+    "name": "Prompt Advisers",
+    "description": "AI consulting firm specializing in helping businesses leverage large language models and AI tools",
+    "founded": "2024",
+    "website": "https://promptadvisers.com"
+  },
+  "services": [
+    "AI Strategy Consulting",
+    "Custom LLM Application Development",
+    "AI Training & Workshops",
+    "Prompt Engineering Services",
+    "AI Integration Consulting"
+  ],
+  "team": [
+    {"name": "Sujee", "role": "Founder & Lead Consultant", "email": "sujee@promptadvisers.com"}
+  ],
+  "clients": [],
+  "brand_voice": "Professional yet approachable. We simplify complex AI concepts. We're collaborative partners, not just vendors.",
+  "key_differentiators": [
+    "Hands-on implementation, not just strategy decks",
+    "Deep expertise across multiple LLM providers",
+    "Focus on practical ROI, not hype"
+  ]
+}
