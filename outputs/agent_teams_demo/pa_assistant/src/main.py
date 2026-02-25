@@ -185,6 +185,18 @@ async def main() -> None:
     whatsapp_channel = None
     if settings.WHATSAPP_ENABLED:
         try:
+            # Verify neonize is available and at a compatible version.
+            try:
+                import neonize
+                neonize_version = getattr(neonize, "__version__", "unknown")
+                logger.info("neonize version: %s", neonize_version)
+            except ImportError:
+                raise RuntimeError(
+                    "WhatsApp is enabled but neonize is not installed.\n"
+                    "Install with: pip install neonize\n"
+                    "Note: neonize requires Go for CGo bindings."
+                )
+
             from src.channels import WhatsAppChannel
 
             whatsapp_channel = WhatsAppChannel(
@@ -192,10 +204,12 @@ async def main() -> None:
             )
             gateway.register_channel(whatsapp_channel.channel_id, whatsapp_channel)
             logger.info("WhatsApp channel registered")
+        except RuntimeError as exc:
+            logger.error("WhatsApp channel: %s", exc)
         except Exception:
             logger.exception(
                 "Failed to initialise WhatsApp channel. "
-                "Ensure neonize is installed: pip install neonize"
+                "Ensure neonize >= 0.3.14 is installed: pip install neonize"
             )
 
     # ------------------------------------------------------------------
@@ -235,6 +249,14 @@ async def main() -> None:
             "LLM provider is not reachable. The assistant will start but "
             "may not be able to respond to queries until the provider is "
             "available."
+        )
+
+    # WhatsApp connection health is checked after startup since connect()
+    # is blocking and runs in an executor.  Log the initial state here.
+    if whatsapp_channel is not None:
+        logger.info(
+            "WhatsApp channel initialised (connection will be established "
+            "in the background). Scan the QR code when prompted."
         )
 
     # ------------------------------------------------------------------

@@ -1,10 +1,21 @@
 """
-WhatsApp messaging channel via the neonize library.
+WhatsApp messaging channel via the neonize library (v0.3.14+).
 
 Uses neonize (Python bindings for the Whatsmeow Go library) to connect to
 WhatsApp Web and send/receive messages.  Implements the
 :class:`~src.gateway.router.Channel` protocol so the gateway can route
 messages to and from WhatsApp seamlessly.
+
+Neonize API notes (v0.3.14)
+---------------------------
+- Event handlers are registered with the ``@client.event(EventType)``
+  decorator.  Handlers receive exactly two arguments: ``(client, event)``.
+- ``send_message()`` requires a JID protobuf object, not a string.
+- ``mark_read()`` uses variadic ``*message_ids``; all other parameters
+  (``chat``, ``sender``, ``receipt``) are keyword-only.
+- ``client.connect()`` is a **blocking** call (ctypes into Go) and must be
+  run inside ``run_in_executor`` to avoid blocking the asyncio loop.
+- QR codes are displayed automatically via *segno* unless overridden.
 
 .. warning::
 
@@ -31,17 +42,28 @@ logger = logging.getLogger(__name__)
 # Conditional neonize import
 # ---------------------------------------------------------------------------
 
+_NEONIZE_AVAILABLE = False
+
 try:
     from neonize.client import NewClient
-    from neonize.events import MessageEv, ConnectedEv, PairStatusEv
+    from neonize.events import (
+        ConnectedEv,
+        DisconnectedEv,
+        LoggedOutEv,
+        MessageEv,
+        PairStatusEv,
+        TemporaryBanEv,
+        event as _neonize_stop_event,
+    )
+    from neonize.utils import Jid2String, build_jid
     from neonize.utils.enum import ReceiptType
+    from neonize.proto.Neonize_pb2 import JID
     from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import (
         Message as WAMessage,
     )
 
     _NEONIZE_AVAILABLE = True
 except ImportError:
-    _NEONIZE_AVAILABLE = False
     logger.debug(
         "neonize is not installed. WhatsApp channel will not be available. "
         "Install with: pip install neonize"
@@ -49,6 +71,16 @@ except ImportError:
 
 if TYPE_CHECKING:
     from src.gateway.router import Gateway, InboundMessage, OutboundMessage
+
+
+def _jid_to_str(jid: Any) -> str:
+    """Convert a JID protobuf object to a string, with fallback."""
+    if _NEONIZE_AVAILABLE:
+        try:
+            return Jid2String(jid)
+        except Exception:
+            return str(jid)
+    return str(jid)
 
 
 class WhatsAppChannel:
@@ -94,9 +126,13 @@ class WhatsAppChannel:
         self._client: Any = None  # neonize.NewClient
         self._gateway: Gateway | None = None
         self._running = False
+        self._connected = False
 
-        # Pending approval requests: mapping from JID -> asyncio.Future[bool]
+        # Pending approval requests: mapping from JID string -> asyncio.Future[bool]
         self._pending_approvals: dict[str, asyncio.Future[bool]] = {}
+
+        # Store JID objects for sending replies back (JID string -> JID protobuf)
+        self._jid_cache: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -104,8 +140,8 @@ class WhatsAppChannel:
 
     async def start(self, gateway: "Gateway") -> None:
         """
-        Initialise the neonize client, handle QR code pairing, and register
-        the message handler.
+        Initialise the neonize client, register event handlers via the
+        ``@client.event()`` decorator, and connect.
 
         Parameters
         ----------
@@ -117,15 +153,39 @@ class WhatsAppChannel:
 
         logger.info("Starting WhatsApp channel (session=%s)", self._session_path)
 
-        # Create the neonize client with a session store.
+        # Create the neonize client with the session database path.
         self._client = NewClient(self._session_path)
 
-        # Register event handlers.
-        self._client.on(ConnectedEv, self._on_connected)
-        self._client.on(PairStatusEv, self._on_pair_status)
-        self._client.on(MessageEv, self._on_message)
+        # Register event handlers using the @client.event() decorator pattern.
+        # We use closures to capture `self` since neonize handlers must have
+        # the signature (client, event) with exactly 2 arguments.
+        channel = self  # capture for closures
 
-        # Connect -- this blocks until disconnect, so run in executor.
+        @self._client.event(ConnectedEv)
+        def on_connected(client: Any, event: Any) -> None:
+            channel._on_connected(client, event)
+
+        @self._client.event(PairStatusEv)
+        def on_pair_status(client: Any, event: Any) -> None:
+            channel._on_pair_status(client, event)
+
+        @self._client.event(MessageEv)
+        def on_message(client: Any, event: Any) -> None:
+            channel._on_message(client, event)
+
+        @self._client.event(DisconnectedEv)
+        def on_disconnected(client: Any, event: Any) -> None:
+            channel._on_disconnected(client, event)
+
+        @self._client.event(LoggedOutEv)
+        def on_logged_out(client: Any, event: Any) -> None:
+            channel._on_logged_out(client, event)
+
+        @self._client.event(TemporaryBanEv)
+        def on_temporary_ban(client: Any, event: Any) -> None:
+            channel._on_temporary_ban(client, event)
+
+        # connect() is a blocking ctypes call into Go — run in executor.
         loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(None, self._client.connect)
@@ -136,6 +196,14 @@ class WhatsAppChannel:
     async def stop(self) -> None:
         """Disconnect cleanly from WhatsApp."""
         self._running = False
+        self._connected = False
+
+        # Signal the neonize stop event so connect() returns.
+        if _NEONIZE_AVAILABLE:
+            try:
+                _neonize_stop_event.set()
+            except Exception:
+                pass
 
         if self._client is not None:
             try:
@@ -146,81 +214,124 @@ class WhatsAppChannel:
             self._client = None
 
         # Cancel any pending approval futures.
-        for jid, future in self._pending_approvals.items():
+        for jid_str, future in self._pending_approvals.items():
             if not future.done():
                 future.set_result(False)
         self._pending_approvals.clear()
+        self._jid_cache.clear()
 
         logger.info("WhatsApp channel stopped")
 
     # ------------------------------------------------------------------
-    # Internal event handlers
+    # Internal event handlers (called from neonize decorator closures)
     # ------------------------------------------------------------------
 
     def _on_connected(self, client: Any, event: Any) -> None:
         """Called when the client successfully connects to WhatsApp."""
+        self._connected = True
         logger.info("WhatsApp connected successfully")
 
     def _on_pair_status(self, client: Any, event: Any) -> None:
-        """
-        Called during QR code pairing.
+        """Called during QR code pairing with status info."""
+        try:
+            user_id = event.ID.User if hasattr(event, "ID") else "unknown"
+            logger.info("WhatsApp paired successfully as %s", user_id)
+        except Exception:
+            logger.info("WhatsApp pairing status received")
 
-        The QR code is printed to the terminal for the user to scan.
-        """
-        logger.info("WhatsApp pairing status received")
-        # neonize handles QR display internally via terminal output.
-        # If a custom QR handler is needed, it can be injected here.
+    def _on_disconnected(self, client: Any, event: Any) -> None:
+        """Called when the connection to WhatsApp is lost."""
+        self._connected = False
+        logger.warning("WhatsApp disconnected")
+
+    def _on_logged_out(self, client: Any, event: Any) -> None:
+        """Called when the session is logged out (may need re-pairing)."""
+        self._connected = False
+        reason = getattr(event, "Reason", "unknown")
+        logger.error(
+            "WhatsApp logged out (reason=%s). You may need to re-pair "
+            "by deleting the session database and restarting.",
+            reason,
+        )
+
+    def _on_temporary_ban(self, client: Any, event: Any) -> None:
+        """Called when WhatsApp issues a temporary ban."""
+        self._connected = False
+        code = getattr(event, "Code", "unknown")
+        expire = getattr(event, "Expire", "unknown")
+        logger.error(
+            "WhatsApp temporary ban! Code=%s, Expires=%s. "
+            "Reduce message frequency and review WhatsApp ToS.",
+            code,
+            expire,
+        )
 
     def _on_message(self, client: Any, event: Any) -> None:
         """
         Handle an incoming WhatsApp message.
 
         Normalises the message into an :class:`InboundMessage` and sends it
-        to the gateway for processing.  Media messages are logged but not
-        currently processed.
+        to the gateway for processing.
         """
         if not self._running or self._gateway is None:
             return
 
         try:
-            # Extract message information from the neonize event.
+            # Extract message information from the neonize MessageEv.
             info = event.Info
-            sender_jid = str(info.MessageSource.Sender)
-            chat_jid = str(info.MessageSource.Chat)
+            sender_jid = info.MessageSource.Sender  # JID protobuf object
+            chat_jid = info.MessageSource.Chat       # JID protobuf object
 
-            # Extract text content.
+            # Convert JIDs to strings for indexing.
+            sender_str = _jid_to_str(sender_jid)
+            chat_str = _jid_to_str(chat_jid)
+
+            # Cache the JID objects for sending replies back.
+            self._jid_cache[chat_str] = chat_jid
+            self._jid_cache[sender_str] = sender_jid
+
+            # Skip messages from self.
+            if getattr(info.MessageSource, "IsFromMe", False):
+                return
+
+            # Extract text content from the protobuf Message.
             message = event.Message
             text_content: str | None = None
 
-            if message.conversation:
+            if hasattr(message, "conversation") and message.conversation:
                 text_content = message.conversation
-            elif message.extendedTextMessage and message.extendedTextMessage.text:
+            elif (
+                hasattr(message, "extendedTextMessage")
+                and message.extendedTextMessage
+                and hasattr(message.extendedTextMessage, "text")
+                and message.extendedTextMessage.text
+            ):
                 text_content = message.extendedTextMessage.text
-            elif message.imageMessage:
-                logger.info("Received image message from %s (not processed)", sender_jid)
+            elif hasattr(message, "imageMessage") and message.imageMessage:
+                logger.info("Received image from %s (not processed)", sender_str)
                 return
-            elif message.videoMessage:
-                logger.info("Received video message from %s (not processed)", sender_jid)
+            elif hasattr(message, "videoMessage") and message.videoMessage:
+                logger.info("Received video from %s (not processed)", sender_str)
                 return
-            elif message.audioMessage:
-                logger.info("Received audio message from %s (not processed)", sender_jid)
+            elif hasattr(message, "audioMessage") and message.audioMessage:
+                logger.info("Received audio from %s (not processed)", sender_str)
                 return
-            elif message.documentMessage:
-                logger.info("Received document message from %s (not processed)", sender_jid)
+            elif hasattr(message, "documentMessage") and message.documentMessage:
+                logger.info("Received document from %s (not processed)", sender_str)
                 return
-            elif message.stickerMessage:
-                logger.info("Received sticker from %s (not processed)", sender_jid)
+            elif hasattr(message, "stickerMessage") and message.stickerMessage:
+                logger.info("Received sticker from %s (not processed)", sender_str)
                 return
             else:
-                logger.debug("Received unsupported message type from %s", sender_jid)
+                logger.debug("Received unsupported message type from %s", sender_str)
                 return
 
             if not text_content or not text_content.strip():
                 return
 
             # Check if this is a response to a pending approval request.
-            if sender_jid in self._pending_approvals:
-                self._handle_approval_response(sender_jid, text_content.strip())
+            if sender_str in self._pending_approvals:
+                self._handle_approval_response(sender_str, text_content.strip())
                 return
 
             # Build an InboundMessage and route it through the gateway.
@@ -229,11 +340,11 @@ class WhatsAppChannel:
             inbound = InboundMessage(
                 content=text_content.strip(),
                 channel_id=self.channel_id,
-                session_id=f"whatsapp:{chat_jid}",
-                author=sender_jid,
+                session_id=f"whatsapp:{chat_str}",
+                author=sender_str,
                 metadata={
-                    "sender_jid": sender_jid,
-                    "chat_jid": chat_jid,
+                    "sender_jid": sender_str,
+                    "chat_jid": chat_str,
                 },
             )
 
@@ -243,13 +354,14 @@ class WhatsAppChannel:
                 self._gateway.ingest(inbound), loop
             )
 
-            # Mark the message as read.
+            # Mark the message as read using the correct neonize API:
+            # mark_read(*message_ids, chat=JID, sender=JID, receipt=ReceiptType)
             try:
                 client.mark_read(
-                    [info.ID],
-                    info.MessageSource.Chat,
-                    info.MessageSource.Sender,
-                    receipt_type=ReceiptType.READ,
+                    info.ID,
+                    chat=chat_jid,
+                    sender=sender_jid,
+                    receipt=ReceiptType.READ,
                 )
             except Exception:
                 logger.debug("Failed to mark message as read")
@@ -257,9 +369,9 @@ class WhatsAppChannel:
         except Exception:
             logger.exception("Error processing incoming WhatsApp message")
 
-    def _handle_approval_response(self, sender_jid: str, text: str) -> None:
+    def _handle_approval_response(self, sender_str: str, text: str) -> None:
         """Process a yes/no reply to an approval request."""
-        future = self._pending_approvals.pop(sender_jid, None)
+        future = self._pending_approvals.pop(sender_str, None)
         if future is None or future.done():
             return
 
@@ -269,10 +381,34 @@ class WhatsAppChannel:
 
         logger.info(
             "Approval response from %s: %s (%s)",
-            sender_jid,
+            sender_str,
             text,
             "approved" if approved else "denied",
         )
+
+    # ------------------------------------------------------------------
+    # JID resolution
+    # ------------------------------------------------------------------
+
+    def _resolve_jid(self, jid_string: str) -> Any:
+        """
+        Resolve a JID string back to a JID protobuf object.
+
+        First checks the cache (populated from incoming messages), then
+        falls back to building a JID from the string.
+        """
+        if jid_string in self._jid_cache:
+            return self._jid_cache[jid_string]
+
+        # Attempt to build a JID from the string.
+        # Format: "user@server" or "user:device@server"
+        if _NEONIZE_AVAILABLE and "@" in jid_string:
+            user_part, server = jid_string.split("@", 1)
+            return build_jid(user_part, server)
+
+        # Last resort: return the string (will likely fail at send time).
+        logger.warning("Could not resolve JID for %s", jid_string)
+        return jid_string
 
     # ------------------------------------------------------------------
     # Channel protocol: send
@@ -283,6 +419,8 @@ class WhatsAppChannel:
         Send a text message back via WhatsApp.
 
         Enforces a minimum interval between sends for rate limiting.
+        The ``send_message()`` call requires a JID protobuf object, not a
+        string.
 
         Parameters
         ----------
@@ -300,24 +438,28 @@ class WhatsAppChannel:
             await asyncio.sleep(self._min_send_interval - elapsed)
 
         try:
-            # Extract the target JID from the session_id.
-            # session_id format: "whatsapp:<chat_jid>"
-            chat_jid = message.session_id
-            if chat_jid.startswith("whatsapp:"):
-                chat_jid = chat_jid[len("whatsapp:"):]
+            # Extract the target JID string from the session_id.
+            # session_id format: "whatsapp:<chat_jid_string>"
+            chat_jid_str = message.session_id
+            if chat_jid_str.startswith("whatsapp:"):
+                chat_jid_str = chat_jid_str[len("whatsapp:"):]
 
-            # Build and send the WhatsApp message via neonize.
+            # Resolve to a JID protobuf object for send_message().
+            chat_jid = self._resolve_jid(chat_jid_str)
+
+            # send_message() accepts a str or a Message protobuf.
+            # Passing a str is simplest — neonize wraps it automatically.
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None,
                 lambda: self._client.send_message(
                     chat_jid,
-                    WAMessage(conversation=message.content),
+                    message.content,
                 ),
             )
 
             self._last_send_time = time.monotonic()
-            logger.debug("Sent WhatsApp message to %s", chat_jid)
+            logger.debug("Sent WhatsApp message to %s", chat_jid_str)
 
         except Exception:
             logger.exception("Failed to send WhatsApp message")
@@ -331,10 +473,6 @@ class WhatsAppChannel:
     ) -> bool:
         """
         Send an approval request via WhatsApp and wait for a reply.
-
-        Formats the approval prompt as a text message with the action
-        description and details, then waits for the user to reply with
-        "yes" or "no".
 
         Parameters
         ----------
@@ -368,23 +506,21 @@ class WhatsAppChannel:
 
         prompt_text = "\n".join(lines)
 
-        # Determine the target JID.  The approval is sent to the first
-        # available session, since we may not have a specific target.
-        # In practice, the gateway should provide the originating session.
-        target_jid: str | None = None
+        # Determine the target JID string.
+        target_jid_str: str | None = None
         if details.get("chat_jid"):
-            target_jid = str(details["chat_jid"])
+            target_jid_str = str(details["chat_jid"])
         elif details.get("sender_jid"):
-            target_jid = str(details["sender_jid"])
+            target_jid_str = str(details["sender_jid"])
 
-        if target_jid is None:
+        if target_jid_str is None:
             logger.error("No target JID for approval request")
             return False
 
         # Create a future to wait on.
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
-        self._pending_approvals[target_jid] = future
+        self._pending_approvals[target_jid_str] = future
 
         # Send the approval prompt.
         try:
@@ -393,13 +529,13 @@ class WhatsAppChannel:
             approval_msg = OutboundMessage(
                 content=prompt_text,
                 channel_id=self.channel_id,
-                session_id=f"whatsapp:{target_jid}",
+                session_id=f"whatsapp:{target_jid_str}",
                 message_type="approval",
             )
             await self.send(approval_msg)
         except Exception:
             logger.exception("Failed to send approval request via WhatsApp")
-            self._pending_approvals.pop(target_jid, None)
+            self._pending_approvals.pop(target_jid_str, None)
             return False
 
         # Wait for the response with a timeout.
@@ -407,9 +543,17 @@ class WhatsAppChannel:
             result = await asyncio.wait_for(future, timeout=300)
             return result
         except asyncio.TimeoutError:
-            self._pending_approvals.pop(target_jid, None)
-            logger.warning("Approval request timed out for %s", target_jid)
+            self._pending_approvals.pop(target_jid_str, None)
+            logger.warning("Approval request timed out for %s", target_jid_str)
             return False
+
+    # ------------------------------------------------------------------
+    # Health check
+    # ------------------------------------------------------------------
+
+    async def health_check(self) -> bool:
+        """Return ``True`` if the WhatsApp client is connected."""
+        return self._running and self._connected and self._client is not None
 
     # ------------------------------------------------------------------
     # Repr
@@ -418,5 +562,6 @@ class WhatsAppChannel:
     def __repr__(self) -> str:
         return (
             f"<WhatsAppChannel running={self._running} "
+            f"connected={self._connected} "
             f"session={self._session_path!r}>"
         )

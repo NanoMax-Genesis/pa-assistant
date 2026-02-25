@@ -52,6 +52,52 @@ source venv/bin/activate
 python src/main.py
 ```
 
+## WhatsApp Setup
+
+PA Assistant integrates with WhatsApp via the [neonize](https://github.com/krypton-byte/neonize) library (Python bindings for the Whatsmeow Go library). This provides a direct protocol connection — no browser needed.
+
+### Prerequisites
+
+- **Go** (required for neonize's CGo bindings): https://go.dev/dl/
+- **neonize** >= 0.3.14: `pip install neonize`
+
+### Quick Start
+
+```bash
+# 1. Install neonize
+pip install neonize
+
+# 2. Enable WhatsApp in .env
+echo "WHATSAPP_ENABLED=true" >> .env
+
+# 3. Start the assistant
+python src/main.py
+# A QR code will appear in the terminal — scan it with WhatsApp
+# (Settings > Linked Devices > Link a Device)
+```
+
+### Demo Script
+
+A standalone demo script is included for verifying neonize connectivity without the full assistant:
+
+```bash
+python src/channels/whatsapp_demo.py
+```
+
+This script echoes back any received message. Use it to verify your setup before running the full assistant.
+
+### Important Notes
+
+- **Ban risk**: WhatsApp does not officially support third-party automation. To minimise risk:
+  - Rate limiting is enforced (minimum 1 second between outbound messages)
+  - Only respond to user-initiated conversations
+  - Do not send bulk or unsolicited messages
+- **Session persistence**: The session is stored in `data/whatsapp_session.db`. Delete this file to re-pair.
+- **QR code pairing**: Required on first run. The QR code is displayed in the terminal via the `segno` library (installed with neonize).
+- **Approval flow**: When the assistant needs approval for an action, it sends a message asking you to reply "YES" or "NO".
+
+See [docs/whatsapp_setup.md](docs/whatsapp_setup.md) for detailed setup instructions and troubleshooting.
+
 ## Architecture Overview
 
 ```
