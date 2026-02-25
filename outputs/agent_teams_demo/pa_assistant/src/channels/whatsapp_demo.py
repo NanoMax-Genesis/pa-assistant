@@ -19,9 +19,23 @@ Press Ctrl+C to stop.
 
 from __future__ import annotations
 
+import io
 import logging
+import os
 import signal
 import sys
+
+# ---------------------------------------------------------------------------
+# Fix Windows terminal encoding for QR code display.
+# segno uses Unicode block characters that cp1252 cannot render.
+# ---------------------------------------------------------------------------
+
+if sys.platform == "win32":
+    # Force UTF-8 output so segno's QR code renders correctly.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    # Also set the Windows console to UTF-8 mode.
+    os.system("chcp 65001 >nul 2>&1")
 
 # ---------------------------------------------------------------------------
 # Check neonize is available
@@ -40,6 +54,7 @@ try:
     )
     from neonize.utils import Jid2String
     from neonize.utils.enum import ReceiptType
+    import segno
 except ImportError:
     print(
         "ERROR: neonize is not installed.\n"
@@ -72,6 +87,24 @@ SESSION_DB = "data/whatsapp_demo.db"
 # ---------------------------------------------------------------------------
 
 client = NewClient(SESSION_DB)
+
+
+# Custom QR handler that falls back to file-based display on encoding errors.
+@client.qr
+def on_qr(_: NewClient, data_qr: bytes) -> None:
+    """Display QR code in terminal, falling back to PNG file on error."""
+    qr = segno.make_qr(data_qr)
+    try:
+        qr.terminal(compact=True)
+    except (UnicodeEncodeError, OSError):
+        # Terminal can't render Unicode blocks — save as PNG instead.
+        qr_path = os.path.join("data", "whatsapp_qr.png")
+        qr.save(qr_path, scale=8)
+        log.info(
+            "QR code saved to %s (terminal encoding issue). "
+            "Open this file and scan with WhatsApp.",
+            os.path.abspath(qr_path),
+        )
 
 
 @client.event(ConnectedEv)
